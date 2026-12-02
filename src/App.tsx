@@ -4,6 +4,7 @@ import { ActionButton } from './components/ActionButton';
 import { ConfigSection } from './components/ConfigSection';
 import {
   loadSyncConfig,
+  mergeAppData,
   saveSyncConfig,
   syncWithGist,
   type GistSyncConfig,
@@ -23,6 +24,21 @@ import {
 } from './lib/sound';
 import { loadAppData, saveAppData } from './lib/storage';
 import type { AppData, AppSettings, LogEntry, TaskItem } from './types';
+
+type SyncOptions = { preferRemoteTasks?: boolean; showFeedback?: boolean };
+
+function summarizeLogs(logs: LogEntry[]) {
+  const countMap = new Map<string, number>();
+  const lastTsMap = new Map<string, number>();
+  let totalPoints = 0;
+  for (const log of logs) {
+    totalPoints += log.points;
+    countMap.set(log.taskId, (countMap.get(log.taskId) ?? 0) + 1);
+    const previous = lastTsMap.get(log.taskId);
+    if (previous === undefined || log.timestamp > previous) lastTsMap.set(log.taskId, log.timestamp);
+  }
+  return { countMap, lastTsMap, totalPoints, totalActions: logs.length };
+}
 
 function localDateHeading(timestamp: number): string {
   const d = new Date(timestamp);
@@ -65,6 +81,7 @@ export function App() {
   const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'ok' | 'error'>('idle');
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncBanner, setSyncBanner] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState(false);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [levelUpBanner, setLevelUpBanner] = useState<number | null>(null);
@@ -80,9 +97,27 @@ export function App() {
   const deletedTaskIdsRef = useRef<Set<string>>(new Set());
   const syncTimerRef = useRef<number | null>(null);
   const bannerTimerRef = useRef<number | null>(null);
+  const lastActionTsRef = useRef(0);
+  const syncingRef = useRef(false);
+  const pendingSyncRef = useRef<SyncOptions | null>(null);
 
-  dataRef.current = data;
-  syncConfigRef.current = syncConfig;
+  const commitData = (next: AppData) => {
+    try {
+      saveAppData(next);
+    } catch {
+      setSaveError(true);
+      return false;
+    }
+    dataRef.current = next;
+    setData(next);
+    setSaveError(false);
+    return true;
+  };
+
+  const applySyncConfig = (next: GistSyncConfig) => {
+    syncConfigRef.current = next;
+    setSyncConfig(next);
+  };
 
   const showSyncBanner = (message: string) => {
     setSyncBanner(message);
@@ -96,10 +131,6 @@ export function App() {
   };
 
   useEffect(() => {
-    saveAppData(data);
-  }, [data]);
-
-  useEffect(() => {
     saveSyncConfig(syncConfig);
   }, [syncConfig]);
 
@@ -109,10 +140,11 @@ export function App() {
 
   const runSync = async (
     overrideConfig?: GistSyncConfig,
-    options?: { preferRemoteTasks?: boolean; showFeedback?: boolean }
+    options?: SyncOptions
   ) => {
     const cfg = overrideConfig ?? syncConfigRef.current;
     if (!cfg.enabled || !cfg.token) {
+      setSyncState('idle');
       if (options?.showFeedback) {
         if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
           void navigator.serviceWorker.getRegistration().then((reg) => reg?.update());
@@ -128,27 +160,44 @@ export function App() {
       return;
     }
 
+    if (syncingRef.current) {
+      pendingSyncRef.current = { ...pendingSyncRef.current, ...options };
+      return;
+    }
+    syncingRef.current = true;
+    const initial = dataRef.current;
+    const deletedLogs = new Set(deletedLogIdsRef.current);
+    const deletedTasks = new Set(deletedTaskIdsRef.current);
+    let changedDuringSync = false;
     setSyncState('syncing');
     setSyncError(null);
     try {
       const res = await syncWithGist({
         config: cfg,
-        localData: dataRef.current,
-        deletedLogIds: deletedLogIdsRef.current,
-        deletedTaskIds: deletedTaskIdsRef.current,
+        localData: initial,
+        deletedLogIds: deletedLogs,
+        deletedTaskIds: deletedTasks,
         preferRemoteTasks: options?.preferRemoteTasks,
       });
-      deletedLogIdsRef.current.clear();
-      deletedTaskIdsRef.current.clear();
-      setData(res.merged);
-      syncLatestLogsToNative(res.merged.logs);
+      if (syncConfigRef.current !== cfg) return;
+      const current = dataRef.current;
+      changedDuringSync = current !== initial;
+      const next = changedDuringSync
+        ? mergeAppData(current, res.merged, deletedLogIdsRef.current, {
+            deletedTaskIds: deletedTaskIdsRef.current,
+            preferRemoteTasks: current.tasks === initial.tasks,
+          }).merged
+        : res.merged;
+      if (!commitData(next)) throw new Error('同期結果を端末に保存できませんでした');
+      for (const id of deletedLogs) deletedLogIdsRef.current.delete(id);
+      for (const id of deletedTasks) deletedTaskIdsRef.current.delete(id);
+      syncLatestLogsToNative(next.logs);
       setNowMs(Date.now());
-      setSyncConfig((prev) => ({
-        ...prev,
+      applySyncConfig({
         ...cfg,
         gistId: res.gistId,
         lastSyncedAt: res.syncedAt,
-      }));
+      });
       setSyncState('ok');
       if (options?.showFeedback) {
         if (res.pulledTaskCount > 0 || res.pulledCount > 0) {
@@ -157,16 +206,26 @@ export function App() {
           );
         } else {
           showSyncBanner(
-            `最新データを確認しました（項目 ${res.merged.tasks.length}件 / 履歴 ${res.merged.logs.length}件）`
+            `最新データを確認しました（項目 ${next.tasks.length}件 / 履歴 ${next.logs.length}件）`
           );
         }
       }
     } catch (err) {
+      if (syncConfigRef.current !== cfg) return;
       const msg = err instanceof Error ? err.message : '同期に失敗しました';
       setSyncState('error');
       setSyncError(msg);
       if (options?.showFeedback) {
         showSyncBanner(`取得失敗: ${msg}`);
+      }
+    } finally {
+      syncingRef.current = false;
+      const pending = pendingSyncRef.current;
+      pendingSyncRef.current = null;
+      if (pending) {
+        void runSync(undefined, pending);
+      } else if (changedDuringSync) {
+        scheduleAutoSync();
       }
     }
   };
@@ -213,27 +272,7 @@ export function App() {
     };
   }, []);
 
-  const stats = useMemo(() => {
-    const countMap = new Map<string, number>();
-    const lastTsMap = new Map<string, number>();
-    let totalPoints = 0;
-
-    for (const log of data.logs) {
-      totalPoints += log.points;
-      countMap.set(log.taskId, (countMap.get(log.taskId) ?? 0) + 1);
-      const prev = lastTsMap.get(log.taskId);
-      if (prev === undefined || log.timestamp > prev) {
-        lastTsMap.set(log.taskId, log.timestamp);
-      }
-    }
-
-    return {
-      countMap,
-      lastTsMap,
-      totalPoints,
-      totalActions: data.logs.length,
-    };
-  }, [data.logs]);
+  const stats = useMemo(() => summarizeLogs(data.logs), [data.logs]);
 
   const progress = useMemo(() => computeLevelProgress(stats.totalPoints), [stats.totalPoints]);
   const frictionIndex = useMemo(
@@ -282,24 +321,30 @@ export function App() {
     }));
   }, [data.tasks]);
 
-  const handleTriggerTask = (task: TaskItem, chainReady: boolean) => {
-    const ts = Date.now();
+  const handleTriggerTask = (taskId: string) => {
+    const current = dataRef.current;
+    const task = current.tasks.find((item) => item.id === taskId);
+    if (!task) return null;
+    const ts = Math.max(Date.now(), lastActionTsRef.current + 1);
+    const chainReady = isTaskChainReady(task, current.logs, ts);
+    if (task.requireParent && !chainReady) return null;
     const chainBonus = chainReady ? (task.chainBonus ?? 0) : 0;
     const earnedPoints = task.points + chainBonus;
 
-    const prevPoints = stats.totalPoints;
+    const currentStats = current.logs === data.logs ? stats : summarizeLogs(current.logs);
+    const prevPoints = currentStats.totalPoints;
     const nextPoints = prevPoints + earnedPoints;
     const prevLevel = computeLevelProgress(prevPoints).level;
     const nextLevel = computeLevelProgress(nextPoints).level;
     const leveledUpTo = nextLevel > prevLevel ? nextLevel : undefined;
 
-    const prevFriction = computeFrictionIndex(stats.totalActions);
-    const nextFriction = computeFrictionIndex(stats.totalActions + 1);
+    const prevFriction = computeFrictionIndex(currentStats.totalActions);
+    const nextFriction = computeFrictionIndex(currentStats.totalActions + 1);
     const frictionDelta = Math.max(0.001, prevFriction - nextFriction);
-    const nextTaskCount = (stats.countMap.get(task.id) ?? 0) + 1;
+    const nextTaskCount = (currentStats.countMap.get(task.id) ?? 0) + 1;
 
     const entry: LogEntry = {
-      id: `${ts.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `${ts.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
       taskId: task.id,
       taskName: task.name,
       taskCode: task.code,
@@ -318,19 +363,21 @@ export function App() {
         frictionDelta,
       }),
     };
+    if (!commitData({ ...current, logs: [entry, ...current.logs] })) return null;
+    lastActionTsRef.current = ts;
 
     playActionSound({
-      enabled: data.settings.soundEnabled,
-      volume: data.settings.volume,
-      profile: data.settings.soundProfile,
+      enabled: current.settings.soundEnabled,
+      volume: current.settings.volume,
+      profile: current.settings.soundProfile,
       points: earnedPoints,
       isChain: chainReady,
       leveledUp: leveledUpTo !== undefined,
-      customNames: data.settings.customSoundNames,
+      customNames: current.settings.customSoundNames,
     });
 
     triggerHaptics({
-      enabled: data.settings.hapticsEnabled,
+      enabled: current.settings.hapticsEnabled,
       points: earnedPoints,
       isChain: chainReady,
       leveledUp: leveledUpTo !== undefined,
@@ -360,65 +407,59 @@ export function App() {
     }
 
     setNowMs(ts);
-    setData((prev) => ({
-      ...prev,
-      logs: [entry, ...prev.logs],
-    }));
     notifyNativeTaskLogged(task.id, ts);
     scheduleAutoSync();
+    return { basePoints: task.points, chainBonus, isChain: chainReady };
   };
 
   const handleUndoLatest = () => {
-    if (data.logs.length === 0) return;
-    const removed = data.logs[0];
+    const current = dataRef.current;
+    const removed = current.logs[0];
+    if (!removed || !commitData({ ...current, logs: current.logs.slice(1) })) return;
     deletedLogIdsRef.current.add(removed.id);
-    playUndoSound(data.settings.soundEnabled, data.settings.volume);
-    setData((prev) => ({
-      ...prev,
-      logs: prev.logs.slice(1),
-    }));
+    playUndoSound(current.settings.soundEnabled, current.settings.volume);
     scheduleAutoSync();
   };
 
   const handleUpdateSettings = (patch: Partial<AppSettings>) => {
-    setData((prev) => ({
-      ...prev,
-      settings: { ...prev.settings, ...patch },
-    }));
+    const current = dataRef.current;
+    commitData({ ...current, settings: { ...current.settings, ...patch } });
   };
 
   const handleAddTask = (task: TaskItem) => {
-    setData((prev) => ({ ...prev, tasks: [...prev.tasks, task] }));
+    const current = dataRef.current;
+    if (!commitData({ ...current, tasks: [...current.tasks, task] })) return false;
     scheduleAutoSync();
+    return true;
   };
 
   const handleUpdateTask = (id: string, patch: Partial<TaskItem>) => {
-    setData((prev) => ({
-      ...prev,
-      tasks: prev.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-    }));
+    const current = dataRef.current;
+    if (!commitData({ ...current, tasks: current.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)) })) return;
     scheduleAutoSync();
   };
 
   const handleDeleteTask = (id: string) => {
-    deletedTaskIdsRef.current.add(id);
-    setData((prev) => ({
-      ...prev,
-      tasks: prev.tasks
+    const current = dataRef.current;
+    if (!commitData({
+      ...current,
+      tasks: current.tasks
         .filter((t) => t.id !== id)
         .map((t) => (t.parentId === id ? { ...t, parentId: undefined } : t)),
-    }));
+    })) return;
+    deletedTaskIdsRef.current.add(id);
     scheduleAutoSync();
   };
 
   const handleImportData = (next: AppData) => {
-    setData(next);
+    if (!commitData(next)) return false;
     setNowMs(Date.now());
     scheduleAutoSync();
+    return true;
   };
 
   const handleConnectGist = async (nextConfig: GistSyncConfig) => {
-    setSyncConfig(nextConfig);
+    applySyncConfig(nextConfig);
     if (nextConfig.enabled && nextConfig.token) {
       await runSync(nextConfig);
     }
@@ -558,6 +599,7 @@ export function App() {
         {/* 行動ボタンボード */}
         <section className="board-section">
           <div className="section-label">行動を記録</div>
+          {saveError && <div className="sync-banner is-err" role="alert">端末に保存できませんでした。もう一度お試しください。</div>}
           <div className="task-grid">
             {boardGroups.map(({ root, children }) => {
               if (children.length === 0) {

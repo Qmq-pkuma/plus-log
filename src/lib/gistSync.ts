@@ -86,7 +86,7 @@ export function mergeAppData(
   // タスクもIDベースで和集合マージ（ローカル削除済みIDのみ除外）
   const deletedTasks = options?.deletedTaskIds ?? new Set<string>();
   const preferRemoteTasks =
-    Boolean(options?.preferRemoteTasks) ||
+    options?.preferRemoteTasks ??
     (local.logs.length === 0 && remote.logs.length > 0 && remote.tasks.length > 0);
 
   const localTaskIds = new Set(local.tasks.map((t) => t.id));

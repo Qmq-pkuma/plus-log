@@ -17,11 +17,7 @@ export function loadAppData(): AppData {
 }
 
 export function saveAppData(data: AppData): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    // ストレージ容量超過などの例外は握りつぶす
-  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
 }
 
 export function normalizeAppData(raw: Partial<AppData>): AppData {

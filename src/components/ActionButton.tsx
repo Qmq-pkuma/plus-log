@@ -19,7 +19,7 @@ interface ActionButtonProps {
   nowMs: number;
   chainReady: boolean;
   isChild?: boolean;
-  onTrigger: (task: TaskItem, chainReady: boolean) => void;
+  onTrigger: (taskId: string) => { basePoints: number; chainBonus: number; isChain: boolean } | null;
 }
 
 let popSeq = 0;
@@ -43,14 +43,17 @@ export function ActionButton({
 
   const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
     if (locked) return;
+    const recorded = onTrigger(task.id);
+    if (!recorded) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const hasCoords = e.clientX !== 0 || e.clientY !== 0;
     const x = hasCoords ? e.clientX - rect.left : rect.width / 2;
     const y = hasCoords ? e.clientY - rect.top : rect.height / 2;
 
     const id = ++popSeq;
-    const label = bonus > 0 ? `+${task.points} (+${bonus})` : `+${task.points} pt`;
-    setPops((prev) => [...prev.slice(-3), { id, x, y, label, isChain: chainReady }]);
+    const { basePoints, chainBonus, isChain } = recorded;
+    const label = chainBonus > 0 ? `+${basePoints} (+${chainBonus})` : `+${basePoints} pt`;
+    setPops((prev) => [...prev.slice(-3), { id, x, y, label, isChain }]);
     setJustPressed(true);
 
     window.setTimeout(() => setJustPressed(false), 480);
@@ -58,7 +61,6 @@ export function ActionButton({
       setPops((prev) => prev.filter((p) => p.id !== id));
     }, 760);
 
-    onTrigger(task, chainReady);
   };
 
   const classes = [

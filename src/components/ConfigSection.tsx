@@ -41,10 +41,10 @@ interface ConfigSectionProps {
   onConnectGist: (next: GistSyncConfig) => Promise<void>;
   onManualSync: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onAddTask: (task: TaskItem) => void;
+  onAddTask: (task: TaskItem) => boolean;
   onUpdateTask: (id: string, patch: Partial<TaskItem>) => void;
   onDeleteTask: (id: string) => void;
-  onImportData: (next: AppData) => void;
+  onImportData: (next: AppData) => boolean;
 }
 
 export function ConfigSection({
@@ -177,7 +177,7 @@ export function ConfigSection({
         : {}),
     };
 
-    onAddTask(task);
+    if (!onAddTask(task)) return;
     setNewName('');
     setNewPoints(5);
     setNewParentId('');
@@ -189,7 +189,7 @@ export function ConfigSection({
     try {
       const text = await file.text();
       const parsed = parseImportedJson(text);
-      onImportData(parsed);
+      if (!onImportData(parsed)) throw new Error('端末に保存できなかったため、読み込めませんでした');
       setImportMessage(`読み込み完了：項目 ${parsed.tasks.length}件 / 履歴 ${parsed.logs.length}件`);
     } catch (err) {
       setImportMessage(err instanceof Error ? err.message : 'ファイルの読み込みに失敗しました');
